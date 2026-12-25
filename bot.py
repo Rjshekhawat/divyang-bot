@@ -89,8 +89,8 @@ def page_info(link):
     if image:
         image = urllib.parse.urljoin(link, image)
     desc = " ".join(desc.split())
-    if len(desc) > 450:
-        desc = desc[:450].rsplit(" ", 1)[0] + "..."
+    if len(desc) > 650:
+        desc = desc[:650].rsplit(" ", 1)[0] + "..."
     return image, desc
 
 def fetch():
@@ -141,11 +141,22 @@ async def report(context, text):
         except Exception:
             logging.exception("Admin ko message nahi gaya")
 
+LAST = {}
+
+def due(name):
+    now = datetime.now(IST)
+    if name in LAST and now - LAST[name] < timedelta(minutes=30):
+        return False
+    LAST[name] = now
+    return True
+
 async def check_news(context):
-    items, errors = await asyncio.to_thread(fetch)
-    save(items)
+    errors = []
+    if due("news"):
+        items, errors = await asyncio.to_thread(fetch)
+        save(items)
     cutoff = (datetime.now(IST) - timedelta(days=2)).isoformat()
-    for row in select("posted=0 AND published>?", (cutoff,)):
+    for row in select("posted=0 AND published>?", (cutoff,), 1):
         chat = os.environ["CHANNEL_ID"]
         image, desc = await asyncio.to_thread(page_info, row[0])
         text = format_item(row, desc)
@@ -222,17 +233,18 @@ def fetch_sarkari():
     return p.items
 
 async def check_sarkari(context):
-    try:
-        items = await asyncio.to_thread(fetch_sarkari)
-    except Exception as e:
-        return await report(context, f"Sarkari site: {e}")
-    if not items:
-        return await report(context, "Sarkari site se koi update nahi padha gaya")
-    first = not db.execute("SELECT 1 FROM sarkari LIMIT 1").fetchone()
-    with db:
-        db.executemany("INSERT OR IGNORE INTO sarkari VALUES(?,?,?)", [(l, t, int(first)) for l, t in items])
+    if due("sarkari"):
+        try:
+            items = await asyncio.to_thread(fetch_sarkari)
+        except Exception as e:
+            return await report(context, f"Sarkari site: {e}")
+        if not items:
+            return await report(context, "Sarkari site se koi update nahi padha gaya")
+        first = not db.execute("SELECT 1 FROM sarkari LIMIT 1").fetchone()
+        with db:
+            db.executemany("INSERT OR IGNORE INTO sarkari VALUES(?,?,?)", [(l, t, int(first)) for l, t in items])
     chat = os.getenv("SARKARI_CHANNEL_ID") or os.environ["CHANNEL_ID"]
-    for link, title in db.execute("SELECT link,title FROM sarkari WHERE posted=0 LIMIT 10").fetchall():
+    for link, title in db.execute("SELECT link,title FROM sarkari WHERE posted=0 LIMIT 1").fetchall():
         await context.bot.send_message(chat, f"<b>{html.escape(title)}</b>\n\nस्रोत: sarkariresult.com.cm (निजी वेबसाइट)\nआवेदन से पहले विभाग की आधिकारिक सूचना जाँचें।\n<a href=\"{html.escape(link)}\">विवरण देखें</a>", parse_mode="HTML")
         with db:
             db.execute("UPDATE sarkari SET posted=1 WHERE link=? AND title=?", (link, title))
@@ -289,6 +301,113 @@ async def backup_db(context):
     except Exception:
         logging.exception("Backup nahi hua")
 
+# --- sirf disability / special education + study notes ---
+QUERIES.update({
+    "naukri": ["विशेष शिक्षक भर्ती", "special educator recruitment India"],
+    "yojana": ["दिव्यांग योजना छात्रवृत्ति", "disability scholarship scheme India"],
+    "vibhag": ["site:pib.gov.in दिव्यांगजन", "site:depwd.gov.in OR site:rehabcouncil.nic.in OR site:thenationaltrust.gov.in", "site:who.int OR site:un.org disability"],
+    "khel": ["पैरालंपिक OR Deaflympics OR Special Olympics India"],
+})
+NAMES.setdefault("naukri", "नौकरी")
+KEYS = ("disab", "divyang", "दिव्यांग", "विकलांग", "special educat", "special teacher", "special school", "विशेष शिक्ष", "paralymp", "पैरालंपिक", "deaflympic", "special olympic", "udid", "autism", "inclusive education")
+WORDS = KEYS
+
+def ok(text):
+    return any(k in text.lower() for k in KEYS)
+
+fetch_all = fetch
+def fetch():
+    items, errors = fetch_all()
+    return [i for i in items if ok(i[1] + " " + DESC.get(i[0], "") + " " + i[2])], errors
+
+with db:
+    for link, title in db.execute("SELECT link,title FROM news WHERE posted=0").fetchall():
+        if not ok(title):
+            db.execute("UPDATE news SET posted=1 WHERE link=?", (link,))
+db.execute("CREATE TABLE IF NOT EXISTS notes(n INTEGER)")
+
+async def check_sarkari(context):
+    if not due("sarkari2"):
+        return
+    try:
+        items = await asyncio.to_thread(fetch_sarkari)
+    except Exception as e:
+        return await report(context, f"Sarkari site: {e}")
+    for link, title in items:
+        if ok(title) and not db.execute("SELECT 1 FROM sarkari WHERE link=? AND title=? AND posted=2", (link, title)).fetchone():
+            await context.bot.send_message(os.environ["CHANNEL_ID"], f"<b>{html.escape(title)}</b>\n\nस्रोत: sarkariresult.com.cm (निजी वेबसाइट), आधिकारिक सूचना जाँचें\n<a href=\"{html.escape(link)}\">विवरण देखें</a>", parse_mode="HTML")
+            with db:
+                db.execute("INSERT OR REPLACE INTO sarkari VALUES(?,?,2)", (link, title))
+            return
+
+R = "RPwD Act 2016 की अनुसूची"
+NOTES = [(t, b, R) for t, b in [
+ ("दृष्टिहीनता (Blindness)", "दृष्टि का पूर्ण अभाव, या चश्मे आदि के बाद बेहतर आँख में 3/60 से कम तीक्ष्णता, या दृष्टि क्षेत्र 10 डिग्री से कम। सहायता: ब्रेल, सफेद छड़ी, स्क्रीन रीडर।"),
+ ("अल्प दृष्टि (Low Vision)", "सुधार के बाद भी दृष्टि 6/18 से 3/60 के बीच, या दृष्टि क्षेत्र 40 से 10 डिग्री तक। सहायता: बड़े अक्षर, मैग्नीफायर।"),
+ ("कुष्ठ मुक्त व्यक्ति (Leprosy Cured)", "कुष्ठ ठीक हो चुका हो, पर हाथ-पैर या आँख में संवेदना की कमी या विकृति रह गई हो।"),
+ ("श्रवण बाधिता (Hearing Impairment)", "बधिर: दोनों कानों में 70 dB या अधिक हानि। ऊँचा सुनना: 60 से 70 dB। सहायता: श्रवण यंत्र, सांकेतिक भाषा।"),
+ ("चलन दिव्यांगता (Locomotor)", "हड्डी, मांसपेशी या तंत्रिका के कारण स्वयं या वस्तुओं को चलाने में कठिनाई। सहायता: व्हीलचेयर, रैंप।"),
+ ("बौनापन (Dwarfism)", "चिकित्सीय या आनुवंशिक कारण से वयस्क की लंबाई 147 सेमी या कम।"),
+ ("बौद्धिक दिव्यांगता (Intellectual)", "बौद्धिक कार्य (तर्क, सीखना) और अनुकूल व्यवहार, दोनों में महत्वपूर्ण सीमाएँ। सहायता: IEP, जीवन कौशल प्रशिक्षण।"),
+ ("मानसिक रोग (Mental Illness)", "सोच, मनोदशा, बोध या स्मृति का गंभीर विकार जो निर्णय और दैनिक जीवन को प्रभावित करे। बौद्धिक दिव्यांगता इसमें शामिल नहीं।"),
+ ("ऑटिज़्म (ASD)", "तंत्रिका विकास की स्थिति: सामाजिक संवाद में कठिनाई और दोहराव वाला व्यवहार। सहायता: दृश्य संकेत, तय दिनचर्या।"),
+ ("सेरेब्रल पाल्सी", "जन्म से पहले, दौरान या तुरंत बाद मस्तिष्क की क्षति से गति और मांसपेशी तालमेल प्रभावित। सहायता: फिजियोथेरेपी।"),
+ ("मस्कुलर डिस्ट्रॉफी", "आनुवंशिक रोगों का समूह जिसमें मांसपेशियाँ धीरे-धीरे कमज़ोर होती हैं।"),
+ ("दीर्घकालिक तंत्रिका रोग", "Chronic neurological conditions: अनुसूची में इसके अंतर्गत मल्टीपल स्क्लेरोसिस और पार्किंसन रोग रखे गए हैं।"),
+ ("विशिष्ट अधिगम अक्षमता (SLD)", "भाषा पढ़ने, लिखने, बोलने या गणित में कठिनाई, जैसे डिस्लेक्सिया, डिस्ग्राफिया, डिस्कैल्कुलिया।"),
+ ("मल्टीपल स्क्लेरोसिस", "तंत्रिकाओं की माइलिन परत को क्षति पहुँचाने वाला रोग, जिससे मस्तिष्क और रीढ़ का संदेश बाधित होता है।"),
+ ("वाक् एवं भाषा दिव्यांगता", "लेरिंजेक्टोमी या अफेज़िया जैसी स्थिति से बोलने या भाषा में स्थायी कठिनाई। सहायता: स्पीच थेरेपी।"),
+ ("थैलेसीमिया", "आनुवंशिक रक्त विकार जिसमें हीमोग्लोबिन कम बनता है।"),
+ ("हीमोफीलिया", "आनुवंशिक रोग, ज़्यादातर पुरुषों में, जिसमें खून देर से जमता है।"),
+ ("सिकल सेल रोग", "आनुवंशिक रक्त विकार: लाल कोशिकाएँ हँसिया आकार की, खून की कमी और दर्द के दौरे।"),
+ ("बहु दिव्यांगता (Multiple)", "निर्दिष्ट दिव्यांगताओं में से एक से अधिक, बधिर-अंधता सहित।"),
+ ("एसिड अटैक पीड़ित", "तेज़ाब या संक्षारक पदार्थ से विकृति वाला व्यक्ति।"),
+ ("पार्किंसन रोग", "बढ़ने वाला तंत्रिका रोग: कंपन, अकड़न और धीमी गति।"),
+]] + [
+ ("RPwD Act 2016", "19 अप्रैल 2017 से लागू, 21 दिव्यांगताएँ। बेंचमार्क: कम से कम 40%। धारा 31: 6 से 18 वर्ष तक मुफ्त शिक्षा। धारा 32: उच्च शिक्षा में कम से कम 5% आरक्षण। धारा 34: सरकारी नौकरी में कम से कम 4%।", "India Code, DEPwD"),
+ ("राष्ट्रीय न्यास अधिनियम 1999", "ऑटिज़्म, सेरेब्रल पाल्सी, बौद्धिक और बहु दिव्यांगता वाले व्यक्तियों के कल्याण व कानूनी संरक्षकता के लिए।", "National Trust Act 1999"),
+ ("RCI अधिनियम 1992", "भारतीय पुनर्वास परिषद पुनर्वास और विशेष शिक्षा के पाठ्यक्रम व पेशेवरों के पंजीकरण को विनियमित करती है।", "RCI Act 1992"),
+ ("मानसिक स्वास्थ्य देखभाल अधिनियम 2017", "मानसिक रोग वाले व्यक्तियों को देखभाल का अधिकार और अग्रिम निर्देश (advance directive) की व्यवस्था।", "Mental Healthcare Act 2017"),
+]
+
+def note_text(i):
+    t, b, src = NOTES[i]
+    return f"<b>अध्ययन नोट {i + 1}: {t}</b>\n\n{b}\n\nआधार: {src}"
+
+async def post_note(context):
+    cutoff = (datetime.now(IST) - timedelta(days=2)).isoformat()
+    if select("posted=0 AND published>?", (cutoff,), 1):
+        return
+    n = db.execute("SELECT count(*) FROM notes").fetchone()[0]
+    await context.bot.send_message(os.environ["CHANNEL_ID"], note_text(n % len(NOTES)), parse_mode="HTML")
+    with db:
+        db.execute("INSERT INTO notes VALUES(?)", (n,))
+
+async def notes_cmd(update, context):
+    a = context.args[0] if context.args else ""
+    if a.isdecimal() and 0 < int(a) <= len(NOTES):
+        text = note_text(int(a) - 1)
+    else:
+        text = "ऐसे लिखें: /notes 1\n\n" + "\n".join(f"{i}. {x[0]}" for i, x in enumerate(NOTES, 1))
+    await update.effective_message.reply_text(text, parse_mode="HTML")
+
+select_all = select
+def select(where="1", args=(), limit=5):
+    rows = select_all(where, args, 5000)
+    return [r for r in rows if ok(r[1]) and "news.google.com" not in r[0]][:limit]
+
+TRUSTED = ("gov.in", "nic.in", "who.int", "un.org", "thehindu.com", "indianexpress.com", "hindustantimes.com", "livehindustan.com", "timesofindia.indiatimes.com", "navbharattimes.indiatimes.com", "jagran.com", "amarujala.com", "bhaskar.com", "ndtv.com", "aajtak.in")
+NAMES_OK = ("pib", "the hindu", "indian express", "hindustan", "times of india", "navbharat", "jagran", "amar ujala", "bhaskar", "ndtv", "dd news", "aaj tak")
+select_any = select
+def trusted(row):
+    host = urllib.parse.urlparse(row[0]).hostname or ""
+    if any(host == d or host.endswith("." + d) for d in TRUSTED):
+        return True
+    return (host == "msn.com" or host.endswith(".msn.com")) and any(n in row[2].lower() for n in NAMES_OK)
+
+def select(where="1", args=(), limit=5):
+    return [r for r in select_any(where, args, 5000) if trusted(r)][:limit]
+
 def main():
     from telegram.ext import Application, CommandHandler
     load_env()
@@ -300,9 +419,9 @@ def main():
     app.add_handler(CommandHandler(list(QUERIES), category))
     app.add_handler(CommandHandler("search", search))
     app.add_error_handler(on_error)
-    app.job_queue.run_repeating(check_news, interval=1800, first=10)
+    app.job_queue.run_repeating(check_news, interval=120, first=10)
     app.job_queue.run_daily(digest, time(9, 0, tzinfo=IST))
-    app.job_queue.run_repeating(check_sarkari, interval=1800, first=60)
+    app.job_queue.run_repeating(check_sarkari, interval=120, first=60)
     if os.getenv("PORT"):
         import threading
         from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -316,6 +435,8 @@ def main():
         server = HTTPServer(("0.0.0.0", int(os.environ["PORT"])), Ping)
         threading.Thread(target=server.serve_forever, daemon=True).start()
     app.job_queue.run_repeating(backup_db, interval=60, first=30)
+    app.add_handler(CommandHandler("notes", notes_cmd))
+    app.job_queue.run_repeating(post_note, interval=1800, first=300)
     app.run_polling()
 
 if __name__ == "__main__":
