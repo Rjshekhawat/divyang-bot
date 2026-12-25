@@ -159,6 +159,10 @@ async def check_news(context):
     for row in select("posted=0 AND published>?", (cutoff,), 1):
         chat = os.environ["CHANNEL_ID"]
         image, desc = await asyncio.to_thread(page_info, row[0])
+        if len(desc) < 80:  # SHORT-SKIP
+            with db:
+                db.execute("UPDATE news SET posted=1 WHERE link=?", (row[0],))
+            continue
         text = format_item(row, desc)
         sent = False
         if image:
@@ -397,13 +401,13 @@ def select(where="1", args=(), limit=5):
     return [r for r in rows if ok(r[1]) and "news.google.com" not in r[0]][:limit]
 
 TRUSTED = ("gov.in", "nic.in", "who.int", "un.org", "thehindu.com", "indianexpress.com", "hindustantimes.com", "livehindustan.com", "timesofindia.indiatimes.com", "navbharattimes.indiatimes.com", "jagran.com", "amarujala.com", "bhaskar.com", "ndtv.com", "aajtak.in")
-NAMES_OK = ("pib", "the hindu", "indian express", "hindustan", "times of india", "navbharat", "jagran", "amar ujala", "bhaskar", "ndtv", "dd news", "aaj tak")
+NAMES_OK = ("pib", "gov.in", "अमर उजाला", "जागरण", "भास्कर", "हिन्दुस्तान", "नवभारत", "आज तक", "the hindu", "indian express", "hindustan", "times of india", "navbharat", "jagran", "amar ujala", "bhaskar", "ndtv", "dd news", "aaj tak")
 select_any = select
 def trusted(row):
     host = urllib.parse.urlparse(row[0]).hostname or ""
     if any(host == d or host.endswith("." + d) for d in TRUSTED):
         return True
-    return (host == "msn.com" or host.endswith(".msn.com")) and any(n in row[2].lower() for n in NAMES_OK)
+    return (host == "news.google.com" or host == "msn.com" or host.endswith(".msn.com")) and any(n in row[2].lower() for n in NAMES_OK)
 
 def select(where="1", args=(), limit=5):
     return [r for r in select_any(where, args, 5000) if trusted(r)][:limit]
