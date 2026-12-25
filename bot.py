@@ -9,11 +9,12 @@ BASE = Path(__file__).parent
 IST = timezone(timedelta(hours=5, minutes=30))
 
 QUERIES = {
+    "naukri": ["विशेष शिक्षक सरकारी भर्ती", "\"special educator\" OR \"special teacher\" government recruitment vacancy"],
     "vibhag": ["दिव्यांगजन सशक्तिकरण विभाग", "DEPwD OR \"National Trust\" OR NDFDC OR \"Rehabilitation Council of India\" disability"],
     "yojana": ["दिव्यांग योजना OR पेंशन OR छात्रवृत्ति", "UDID OR ADIP OR \"disability scheme\" OR \"disability pension\" India"],
     "khel": ["पैरालंपिक OR पैरा खेल", "Paralympics OR Deaflympics OR \"Special Olympics\" OR \"blind cricket\" India"],
 }
-NAMES = {"vibhag": "विभाग", "yojana": "योजना", "khel": "खेल"}
+NAMES = {"naukri": "नौकरी", "vibhag": "विभाग", "yojana": "योजना", "khel": "खेल"}
 
 def load_env():
     f = BASE / ".env"
@@ -42,7 +43,7 @@ def parse_feed(data, category):
     return items
 
 UA = {"User-Agent": "Mozilla/5.0"}
-WORDS = ("disab", "divyang", "दिव्यांग", "विकलांग", "paralymp", "para ", "पैरा", "deaf", "blind", "udid", "special olympic")
+WORDS = ("special educat", "special teacher", "विशेष शिक्ष", "disab", "divyang", "दिव्यांग", "विकलांग", "paralymp", "para ", "पैरा", "deaf", "blind", "udid", "special olympic")
 DESC = {}
 
 def parse_bing(data, category):
@@ -176,7 +177,7 @@ async def reply(update, rows):
 
 async def start(update, context):
     await update.effective_message.reply_text(
-        "नमस्ते! कमांड:\n/yojana - योजनाएँ\n/khel - खेल\n/vibhag - विभाग\n/search शब्द - खोजें")
+        "नमस्ते! कमांड:\n/yojana - योजनाएँ\n/khel - खेल\n/vibhag - विभाग\n/naukri - विशेष शिक्षा नौकरी\n/search शब्द - खोजें")
 
 async def category(update, context):
     name = update.effective_message.text.split()[0][1:].split("@")[0].lower()
@@ -192,6 +193,51 @@ async def search(update, context):
 async def on_error(update, context):
     await report(context, str(context.error))
 
+# --- sarkariresult.com.cm ke update ---
+SITE = "https://sarkariresult.com.cm/"
+db.execute("CREATE TABLE IF NOT EXISTS sarkari(link TEXT, title TEXT, posted INTEGER, PRIMARY KEY(link,title))")
+
+class Links(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.items, self.link, self.text = [], None, ""
+    def handle_starttag(self, tag, attrs):
+        if tag == "a":
+            self.link, self.text = dict(attrs).get("href"), ""
+    def handle_data(self, data):
+        self.text += data
+    def handle_endtag(self, tag):
+        if tag == "a" and self.link:
+            link = urllib.parse.urljoin(SITE, self.link).replace("http://", "https://")
+            title = " ".join(self.text.split())
+            year = any(str(y) in title for y in range(2025, 2036))
+            if link.startswith(SITE) and link != SITE and year:
+                self.items.append((link, title))
+            self.link = None
+
+def fetch_sarkari():
+    with urllib.request.urlopen(urllib.request.Request(SITE, headers=UA), timeout=30) as r:
+        p = Links()
+        p.feed(r.read().decode("utf-8", "replace"))
+    return p.items
+
+async def check_sarkari(context):
+    try:
+        items = await asyncio.to_thread(fetch_sarkari)
+    except Exception as e:
+        return await report(context, f"Sarkari site: {e}")
+    if not items:
+        return await report(context, "Sarkari site se koi update nahi padha gaya")
+    first = not db.execute("SELECT 1 FROM sarkari LIMIT 1").fetchone()
+    with db:
+        db.executemany("INSERT OR IGNORE INTO sarkari VALUES(?,?,?)", [(l, t, int(first)) for l, t in items])
+    chat = os.getenv("SARKARI_CHANNEL_ID") or os.environ["CHANNEL_ID"]
+    for link, title in db.execute("SELECT link,title FROM sarkari WHERE posted=0 LIMIT 10").fetchall():
+        await context.bot.send_message(chat, f"<b>{html.escape(title)}</b>\n\nस्रोत: sarkariresult.com.cm (निजी वेबसाइट)\nआवेदन से पहले विभाग की आधिकारिक सूचना जाँचें।\n<a href=\"{html.escape(link)}\">विवरण देखें</a>", parse_mode="HTML")
+        with db:
+            db.execute("UPDATE sarkari SET posted=1 WHERE link=? AND title=?", (link, title))
+        await asyncio.sleep(3)
+
 def main():
     from telegram.ext import Application, CommandHandler
     load_env()
@@ -205,6 +251,19 @@ def main():
     app.add_error_handler(on_error)
     app.job_queue.run_repeating(check_news, interval=1800, first=10)
     app.job_queue.run_daily(digest, time(9, 0, tzinfo=IST))
+    app.job_queue.run_repeating(check_sarkari, interval=1800, first=60)
+    if os.getenv("PORT"):
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        class Ping(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.end_headers()
+                if self.command == "GET":
+                    self.wfile.write(b"OK")
+            do_HEAD = do_GET
+        server = HTTPServer(("0.0.0.0", int(os.environ["PORT"])), Ping)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
     app.run_polling()
 
 if __name__ == "__main__":
