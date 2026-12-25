@@ -238,13 +238,64 @@ async def check_sarkari(context):
             db.execute("UPDATE sarkari SET posted=1 WHERE link=? AND title=?", (link, title))
         await asyncio.sleep(3)
 
+# --- Telegram par database ka backup ---
+BACKUP = "news_backup.db"
+saved = {"id": None, "changes": 0}
+
+async def restore(app):
+    pin = (await app.bot.get_chat(os.environ["ADMIN_ID"])).pinned_message
+    doc = getattr(pin, "document", None)
+    if doc and doc.file_name == BACKUP:
+        path = BASE / "restore.db"
+        await (await app.bot.get_file(doc.file_id)).download_to_drive(path)
+        src = sqlite3.connect(path)
+        with src:
+            tables = src.execute("SELECT sql FROM sqlite_master WHERE type='table'").fetchall()
+        for (sql,) in db.execute("SELECT sql FROM sqlite_master WHERE type='table'").fetchall():
+            if (sql,) not in tables:
+                with src:
+                    src.execute(sql)
+        src.backup(db)
+        src.close()
+        path.unlink()
+        saved["id"] = pin.message_id
+        logging.info("Backup wapas aa gaya")
+    saved["changes"] = db.total_changes
+
+async def backup_db(context):
+    changes = db.total_changes
+    if changes == saved["changes"]:
+        return
+    from telegram import InputMediaDocument
+    chat = os.environ["ADMIN_ID"]
+    path = BASE / BACKUP
+    copy = sqlite3.connect(path)
+    db.backup(copy)
+    copy.close()
+    data = path.read_bytes()
+    path.unlink()
+    try:
+        if saved["id"]:
+            try:
+                await context.bot.edit_message_media(chat_id=chat, message_id=saved["id"], media=InputMediaDocument(data, filename=BACKUP))
+            except Exception as e:
+                logging.warning("Purana backup nahi badla: %s", e)
+                saved["id"] = None
+        if not saved["id"]:
+            msg = await context.bot.send_document(chat, data, filename=BACKUP, disable_notification=True)
+            await context.bot.pin_chat_message(chat, msg.message_id, disable_notification=True)
+            saved["id"] = msg.message_id
+        saved["changes"] = changes
+    except Exception:
+        logging.exception("Backup nahi hua")
+
 def main():
     from telegram.ext import Application, CommandHandler
     load_env()
     logging.basicConfig(level=logging.INFO)
     logging.getLogger("httpx").setLevel(logging.WARNING)  # token log mein na aaye
     os.environ["CHANNEL_ID"]  # na ho to turant ruk jaye
-    app = Application.builder().token(os.environ["BOT_TOKEN"]).build()
+    app = Application.builder().token(os.environ["BOT_TOKEN"]).post_init(restore).post_stop(backup_db).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler(list(QUERIES), category))
     app.add_handler(CommandHandler("search", search))
@@ -264,6 +315,7 @@ def main():
             do_HEAD = do_GET
         server = HTTPServer(("0.0.0.0", int(os.environ["PORT"])), Ping)
         threading.Thread(target=server.serve_forever, daemon=True).start()
+    app.job_queue.run_repeating(backup_db, interval=60, first=30)
     app.run_polling()
 
 if __name__ == "__main__":
